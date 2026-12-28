@@ -9,6 +9,7 @@
  * carrying a tenant_id claim, which is what the RLS policies filter on.
  */
 import { FUNCTIONS_URL, SUPABASE_ANON_KEY } from './supabaseConfig';
+import { withTimeout } from './withTimeout';
 
 const K_TOKEN = 'auth_token';
 const K_REFRESH = 'auth_refresh_token';
@@ -35,6 +36,16 @@ export interface AuthSession {
 }
 
 let cachedToken: string | null = null;
+
+/**
+ * The renewal in progress, if any. Coming back online starts several requests
+ * at once, and a refresh token is single-use: spending it twice can end the
+ * session and leave the display unable to sync until someone signs in again.
+ */
+let refreshing: Promise<boolean> | null = null;
+
+/** Bounds a renewal on a dead link, since every caller waits on the same one. */
+const AUTH_TIMEOUT_MS = 30_000;
 
 export const AuthSession = {
   getToken(): string | null {
@@ -107,14 +118,20 @@ export const AuthSession = {
     // Nothing to renew with: the token is stale and cannot be replaced.
     if (!refreshToken) return false;
 
-    try {
-      const session = await callAuth({ action: 'refresh', refreshToken });
-      AuthSession.save(session);
-      return true;
-    } catch (e) {
-      console.warn('[Auth] refresh failed', e);
-      return !AuthSession.isExpired();
+    if (!refreshing) {
+      refreshing = (async () => {
+        try {
+          AuthSession.save(await withTimeout(callAuth({ action: 'refresh', refreshToken }), AUTH_TIMEOUT_MS));
+          return true;
+        } catch (e) {
+          console.warn('[Auth] refresh failed', e);
+          return !AuthSession.isExpired();
+        } finally {
+          refreshing = null;
+        }
+      })();
     }
+    return refreshing;
   },
 };
 

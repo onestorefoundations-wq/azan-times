@@ -425,11 +425,12 @@ function FileCard({
   onDelete: () => void;
 }) {
   const t = useTheme();
+  const localUrl = useAppStore((s) => s.localCacheIndex[file.id]);
   const highlight = file.isPendingUpload ? '#FB923C80' : file.isActiveBackground ? t.accentTeal : t.borderSubtle;
   return (
     <div style={{ width, borderRadius: 10, background: t.bgSurface, border: `${file.isActiveBackground || file.isPendingUpload ? 2 : 1}px solid ${highlight}`, overflow: 'hidden' }}>
       <div style={{ position: 'relative' }}>
-        <img src={file.localFilePath ?? file.url} alt={file.filename} style={{ width: '100%', height, objectFit: 'cover', display: 'block' }} />
+        <img src={file.localFilePath ?? localUrl ?? file.url} alt={file.filename} style={{ width: '100%', height, objectFit: 'cover', display: 'block' }} />
         {file.isActiveBackground && (
           <span style={{ position: 'absolute', top: 5, left: 5, background: t.accentTeal, color: '#fff', fontSize: 9, fontWeight: 800, padding: '2px 5px', borderRadius: 4 }}>📺 ACTIVE</span>
         )}

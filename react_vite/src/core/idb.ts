@@ -1,8 +1,7 @@
 /**
  * idb.ts
- * Tiny IndexedDB wrapper backing the media cache index and the offline
- * pending-upload queue. Two object stores:
- *   - cacheIndex: { id, url }            (mediaId → cloud url cached via Cache API)
+ * Tiny IndexedDB wrapper backing the offline pending-upload queue. Two object stores:
+ *   - cacheIndex: no longer used; kept so existing databases need no upgrade
  *   - pending:    { localId, blob, meta } (device imports awaiting upload)
  */
 

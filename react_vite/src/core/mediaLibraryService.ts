@@ -91,7 +91,7 @@ export const MediaLibraryService = {
     await proxyJson(res);
   },
 
-  subscribeToLibrary(tenantId: string, onUpdate: (files: MediaFile[]) => void): RealtimeChannel {
+  subscribeToLibrary(tenantId: string, onChange: () => void): RealtimeChannel {
     // Same reason as the config channel: an anon socket subscribes happily and
     // then never matches a row, because media_library's policy is granted to
     // `authenticated` only.
@@ -99,13 +99,7 @@ export const MediaLibraryService = {
 
     return supabase
       .channel(`media_library:${tenantId}`)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'media_library', filter: `tenant_id=eq.${tenantId}` }, async () => {
-        try {
-          onUpdate(await MediaLibraryService.fetchFiles(tenantId));
-        } catch (e) {
-          console.warn('[MediaLib] realtime fetch error', e);
-        }
-      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'media_library', filter: `tenant_id=eq.${tenantId}` }, () => onChange())
       .subscribe();
   },
 };

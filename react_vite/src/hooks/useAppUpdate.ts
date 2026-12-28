@@ -20,6 +20,7 @@
  */
 
 import { useEffect } from 'react';
+import { clearAppCaches } from '../core/mediaCache';
 
 const POLL_MS = 10 * 60 * 1000; // 10 minutes
 
@@ -28,10 +29,8 @@ declare const __BUILD_TIME__: string;
 async function reloadFresh() {
   try {
     // Delete all SW caches so the reload pulls everything fresh.
-    if ('caches' in window) {
-      const keys = await caches.keys();
-      await Promise.all(keys.map((k) => caches.delete(k)));
-    }
+    // Downloaded slides stay: they do not depend on the build.
+    await clearAppCaches();
   } catch {
     // ignore — reload anyway
   }

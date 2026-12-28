@@ -42,6 +42,7 @@ import { syncNativeAlarms } from '../core/nativeAlarms';
 import { SupabaseSync, SyncStatus } from '../core/supabaseSync';
 import { MediaLibraryService } from '../core/mediaLibraryService';
 import { MediaCache } from '../core/mediaCache';
+import { withTimeout } from '../core/withTimeout';
 import { PendingUploads, PendingEntry, mimeFromFilename } from '../core/pendingUploads';
 import { DeviceService } from '../core/deviceService';
 import { applyThemeId } from '../theme';
@@ -63,7 +64,7 @@ export interface AppState {
   // Media (populated in Phase 5)
   mediaFiles: MediaFile[]; // cloud-synced
   pendingUploads: MediaFile[]; // local, not yet uploaded
-  localCacheIndex: Record<string, string>; // mediaId → cached blob URL
+  localCacheIndex: Record<string, string>; // mediaId → blob URL of the stored copy
   isUploadingPending: boolean;
 
   // Actions
@@ -80,8 +81,6 @@ export interface AppState {
   importLocalFiles: (category: string, files: FileList | File[]) => Promise<void>;
   setPendingFileAsBackground: (localId: string) => Promise<void>;
   deletePendingFile: (localId: string) => Promise<void>;
-  downloadMediaFile: (file: MediaFile, onProgress?: (p: number) => void) => Promise<void>;
-  evictFromCache: (fileId: string) => Promise<void>;
   isFileLocal: (fileId: string) => boolean;
 }
 
@@ -100,13 +99,24 @@ let alertTimeout: number | null = null; // epoch ms
 let alertGeneration = 0;
 let inSlideshowPhase = false;
 let mediaChannel: RealtimeChannel | null = null;
-let mediaPollTimer: ReturnType<typeof setInterval> | null = null;
+let mediaPollTimer: ReturnType<typeof setTimeout> | null = null;
+let mediaPollRound = 0;
+let mediaFetchSeq = 0;
+let mediaCaching: Promise<void> | null = null;
+let mediaListFailing = false;
 let uploadingPending = false;
 
 const MEDIA_SNAPSHOT_KEY = 'media_library_snapshot';
 
 /** Matches the config sync interval in supabaseSync.startSync. */
 const MEDIA_POLL_MS = 5 * 60_000;
+
+/** How soon to try again after the media list or a download failed. */
+const MEDIA_RETRY_MS = 30_000;
+let mediaDownloadRetryMs = MEDIA_RETRY_MS;
+
+/** A request on a dead link can hang for minutes; stop waiting well before. */
+const MEDIA_LIST_TIMEOUT_MS = 30_000;
 
 /** Convert a stored pending entry to a MediaFile with a displayable blob URL. */
 function pendingToMediaFile(e: PendingEntry): MediaFile {
@@ -215,7 +225,7 @@ export const allMediaFiles = (s: Pick<AppState, 'mediaFiles' | 'pendingUploads'>
 
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 
-export const useAppStore = create<AppState>((set, get) => {
+export const useAppStore = create<AppState>((set, get, api) => {
   const slideshowEnabled = (): boolean =>
     get().config.slideshow.enabled &&
     hasSlidesAvailable(get());
@@ -271,6 +281,14 @@ export const useAppStore = create<AppState>((set, get) => {
     }
     scheduleTvPhase();
   };
+
+  // The config loads before the slides do, so the check above finds none at
+  // startup and leaves the cycle off. Without this nothing looked again, and
+  // the slideshow stayed off until someone happened to change a setting.
+  api.subscribe((now, before) => {
+    if (now.mediaFiles === before.mediaFiles && now.pendingUploads === before.pendingUploads) return;
+    if (slideshowEnabled() !== (slideshowTimer !== null)) restartSlideshowCycle();
+  });
 
   const recalc = (): void => {
     set({ prayers: calculatePrayers(get().config) });
@@ -375,19 +393,112 @@ export const useAppStore = create<AppState>((set, get) => {
     restartSlideshowCycle();
   };
 
-  // Background-cache cloud files not yet in the local cache index.
-  const autoCacheMedia = async (): Promise<void> => {
-    const files = [...get().mediaFiles];
+  const missingMedia = (): MediaFile[] =>
+    get().mediaFiles.filter((f) => f.url.startsWith('http') && !get().localCacheIndex[f.id]);
+
+  /** Shows [files], from their stored copies where there are any. */
+  const applyMedia = async (files: MediaFile[]): Promise<void> => {
+    const index: Record<string, string> = {};
     for (const f of files) {
-      if (get().localCacheIndex[f.id]) continue;
-      if (!f.url.startsWith('http')) continue;
-      try {
-        const path = await MediaCache.download(f.id, f.url, f.filename);
-        set({ localCacheIndex: { ...get().localCacheIndex, [f.id]: path } });
-      } catch {
-        /* offline / CORS — SW runtime cache still covers display */
-      }
+      const local = await MediaCache.localUrl(f.url);
+      if (local) index[f.id] = local;
     }
+    // A download may have finished while the copies were being looked up.
+    const current = get().localCacheIndex;
+    for (const f of files) if (!index[f.id] && current[f.id]) index[f.id] = current[f.id];
+    set({ mediaFiles: files, localCacheIndex: index });
+  };
+
+  /**
+   * Puts the last known library on screen from disk. Runs before any network
+   * call: a TV that boots with no internet must not wait on a sync attempt to
+   * time out before it can show slides it already has.
+   */
+  const restoreMedia = async (): Promise<void> => {
+    const tenantId = get().config.profile.tenantId;
+    try {
+      const list = JSON.parse(localStorage.getItem(MEDIA_SNAPSHOT_KEY) ?? '[]') as MediaFile[];
+      const mine = list.filter((f) => f.tenantId === tenantId);
+      if (mine.length) await applyMedia(mine.map((f) => ({ ...f, uploadedAt: new Date(f.uploadedAt) })));
+    } catch {
+      /* unreadable snapshot -- the next successful fetch replaces it */
+    }
+  };
+
+  /** Fetches the library list. False if it could not be fetched. */
+  const refreshMediaList = async (): Promise<boolean> => {
+    const tenantId = get().config.profile.tenantId;
+    if (!tenantId) return true;
+    const seq = ++mediaFetchSeq;
+    try {
+      const fresh = await withTimeout(MediaLibraryService.fetchFiles(tenantId), MEDIA_LIST_TIMEOUT_MS);
+      // A later fetch has started, or the account changed: this list is old.
+      if (seq !== mediaFetchSeq || get().config.profile.tenantId !== tenantId) return true;
+      await applyMedia(fresh);
+      if (seq !== mediaFetchSeq) return true;
+      localStorage.setItem(MEDIA_SNAPSHOT_KEY, JSON.stringify(fresh));
+      await MediaCache.prune(fresh.map((f) => f.url));
+      return true;
+    } catch (e) {
+      // Offline: whatever is on screen is the last known list. Keep it.
+      console.warn('[Media] list refresh failed', e);
+      return false;
+    }
+  };
+
+  /** Stores every slide and background that has no local copy yet. */
+  const cacheMissingMedia = (): Promise<void> => {
+    if (mediaCaching) return mediaCaching;
+    const run = async (): Promise<void> => {
+      const tried = new Set<string>();
+      for (;;) {
+        // Re-read each time round, so files added mid-run are picked up too.
+        const next = missingMedia().find((f) => !tried.has(f.id));
+        if (!next) return;
+        tried.add(next.id);
+        try {
+          const local = await MediaCache.download(next.url);
+          if (get().mediaFiles.some((f) => f.id === next.id)) {
+            set({ localCacheIndex: { ...get().localCacheIndex, [next.id]: local } });
+          }
+        } catch (e) {
+          console.warn('[Media] download failed', next.filename, e);
+        }
+      }
+    };
+    mediaCaching = run().finally(() => {
+      mediaCaching = null;
+    });
+    return mediaCaching;
+  };
+
+  /**
+   * One round of media sync, which then schedules the next. These displays are
+   * often online for only a few minutes at a time, so a failed round comes back
+   * quickly instead of waiting out the normal interval.
+   */
+  const pollMedia = async (): Promise<void> => {
+    if (mediaPollTimer) clearTimeout(mediaPollTimer);
+    const round = ++mediaPollRound;
+    const listed = await refreshMediaList();
+    if (listed) {
+      // The network came back without an 'online' event (the router was up all
+      // along, its internet was not), so nothing else knows to sync yet.
+      if (mediaListFailing) void SupabaseSync.syncNow();
+      if (get().pendingUploads.length > 0) void tryAutoUploadPending();
+      await cacheMissingMedia();
+    }
+    mediaListFailing = !listed;
+    if (round !== mediaPollRound) return; // superseded, or sync was stopped
+
+    let delay = MEDIA_POLL_MS;
+    if (!listed) delay = MEDIA_RETRY_MS;
+    else if (missingMedia().length > 0) {
+      // Back off, so a file that can never be stored is not fetched forever.
+      delay = mediaDownloadRetryMs;
+      mediaDownloadRetryMs = Math.min(mediaDownloadRetryMs * 2, MEDIA_POLL_MS);
+    } else mediaDownloadRetryMs = MEDIA_RETRY_MS;
+    mediaPollTimer = setTimeout(() => void pollMedia(), delay);
   };
 
   // Upload queued device imports to the PHP server + media_library.
@@ -430,19 +541,15 @@ export const useAppStore = create<AppState>((set, get) => {
     const tenantId = get().config.profile.tenantId;
     if (!tenantId) return;
     if (mediaChannel) void mediaChannel.unsubscribe();
-    mediaChannel = MediaLibraryService.subscribeToLibrary(tenantId, (files) => set({ mediaFiles: files }));
+    mediaChannel = MediaLibraryService.subscribeToLibrary(tenantId, () => void pollMedia());
 
     // Realtime was the only thing that ever brought a new slide to a second
     // screen: syncNow polls mosque_configs, but slides live in media_library,
     // and refreshMediaLibrary ran only at startup and when a config section
     // moved. Adding a slide changes neither, so if the socket delivered
-    // nothing the other display stayed blank until it was restarted. Poll on
-    // the same cadence as the config sync so realtime is an optimisation
-    // rather than the only path.
-    if (mediaPollTimer) clearInterval(mediaPollTimer);
-    mediaPollTimer = setInterval(() => {
-      if (navigator.onLine && isLinked(get().config)) void get().refreshMediaLibrary();
-    }, MEDIA_POLL_MS);
+    // nothing the other display stayed blank until it was restarted.
+    // pollMedia also runs on a timer, so realtime is an optimisation rather
+    // than the only path.
   };
 
   return {
@@ -465,7 +572,15 @@ export const useAppStore = create<AppState>((set, get) => {
       tickTimer = setInterval(tick, 1000);
       scheduleMidnight();
       await loadPendingUploads();
-      window.addEventListener('online', () => void tryAutoUploadPending());
+      window.addEventListener('online', () => {
+        void tryAutoUploadPending();
+        // Fetch new slides the moment there is a connection: it may not last
+        // until the next poll.
+        if (isLinked(get().config)) {
+          mediaDownloadRetryMs = MEDIA_RETRY_MS;
+          void pollMedia();
+        }
+      });
       await get().startSyncIfLinked();
       // Re-establish realtime + pull on tab resume (mirrors didChangeAppLifecycleState).
       document.addEventListener('visibilitychange', () => {
@@ -484,6 +599,9 @@ export const useAppStore = create<AppState>((set, get) => {
         set({ syncStatus: 'localOnly' });
         return;
       }
+      await restoreMedia();
+      // Slides do not depend on the settings sync, so they do not wait for it.
+      void pollMedia();
       await SupabaseSync.startSync({
         onStatusChange: (s) => set({ syncStatus: s }),
         onConfigUpdated: () => {
@@ -491,7 +609,6 @@ export const useAppStore = create<AppState>((set, get) => {
           void get().refreshMediaLibrary();
         },
       });
-      await get().refreshMediaLibrary();
       subscribeMedia();
       void tryAutoUploadPending();
     },
@@ -504,35 +621,18 @@ export const useAppStore = create<AppState>((set, get) => {
         mediaChannel = null;
       }
       if (mediaPollTimer) {
-        clearInterval(mediaPollTimer);
+        clearTimeout(mediaPollTimer);
         mediaPollTimer = null;
       }
-      set({ mediaFiles: [] });
+      mediaPollRound += 1; // a round still in flight must not reschedule itself
+      mediaFetchSeq += 1;
+      set({ mediaFiles: [], localCacheIndex: {} });
       await get().startSyncIfLinked();
     },
 
     async refreshMediaLibrary() {
-      const tenantId = get().config.profile.tenantId;
-      if (!tenantId) return;
-      set({ localCacheIndex: await MediaCache.allCachedIds() });
-      try {
-        const fresh = await MediaLibraryService.fetchFiles(tenantId);
-        set({ mediaFiles: fresh });
-        localStorage.setItem(MEDIA_SNAPSHOT_KEY, JSON.stringify(fresh.map((f) => ({ ...f, uploadedAt: f.uploadedAt.toISOString() }))));
-      } catch {
-        // Offline: fall back to the last persisted list.
-        const raw = localStorage.getItem(MEDIA_SNAPSHOT_KEY);
-        if (raw) {
-          try {
-            const list = JSON.parse(raw) as MediaFile[];
-            set({ mediaFiles: list.map((f) => ({ ...f, uploadedAt: new Date(f.uploadedAt) })) });
-          } catch {
-            /* ignore */
-          }
-        }
-      }
-      // Background-cache any not-yet-cached cloud files (works once SW/online).
-      void autoCacheMedia();
+      await refreshMediaList();
+      void cacheMissingMedia();
     },
 
     async importLocalFiles(category, files) {
@@ -572,17 +672,6 @@ export const useAppStore = create<AppState>((set, get) => {
     async deletePendingFile(localId) {
       await PendingUploads.remove(localId);
       set({ pendingUploads: get().pendingUploads.filter((f) => f.id !== localId) });
-    },
-
-    async downloadMediaFile(file, onProgress) {
-      const path = await MediaCache.download(file.id, file.url, file.filename, onProgress);
-      set({ localCacheIndex: { ...get().localCacheIndex, [file.id]: path } });
-    },
-
-    async evictFromCache(fileId) {
-      await MediaCache.evict(fileId);
-      const { [fileId]: _removed, ...rest } = get().localCacheIndex;
-      set({ localCacheIndex: rest });
     },
 
     isFileLocal(fileId) {

@@ -2,6 +2,7 @@
  * TabAppInfo.tsx
  * PWA & App management tab: install/uninstall, version info, manual update check.
  */
+import { clearAppCaches } from '../../core/mediaCache';
 import { useEffect, useRef, useState } from 'react';
 import { ApkUpdate, useApkUpdate } from '../../hooks/useApkUpdate';
 import {
@@ -33,6 +34,8 @@ function fmt(iso: string) {
 
 async function clearAllCaches() {
   if (!('caches' in window)) return;
+  // Offline, the slides could not be downloaded again.
+  if (!navigator.onLine) return clearAppCaches();
   const keys = await caches.keys();
   await Promise.all(keys.map((k) => caches.delete(k)));
 }

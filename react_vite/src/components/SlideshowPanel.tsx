@@ -12,8 +12,12 @@ interface Props {
   durationSeconds: number;
 }
 
-export default function SlideshowPanel({ assets, durationSeconds }: Props) {
+export default function SlideshowPanel({ assets: all, durationSeconds }: Props) {
   const [index, setIndex] = useState(0);
+  // Images that would not load, by source. A slide not downloaded yet cannot
+  // load offline, and giving it a turn would show an empty screen.
+  const [failed, setFailed] = useState<ReadonlySet<string>>(new Set());
+  const assets = all.filter((a) => !failed.has(a.localPath));
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
@@ -44,9 +48,7 @@ export default function SlideshowPanel({ assets, durationSeconds }: Props) {
           alt={asset.filename}
           className="absolute inset-0 h-full w-full object-cover transition-opacity duration-700"
           style={{ opacity: i === index ? 1 : 0 }}
-          onError={(e) => {
-            (e.currentTarget as HTMLImageElement).style.opacity = '0';
-          }}
+          onError={() => setFailed((prev) => new Set(prev).add(asset.localPath))}
         />
       ))}
 

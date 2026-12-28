@@ -157,7 +157,8 @@ export default function TvDisplay() {
     >
       {/* Background */}
       {bgUrl ? (
-        <img src={bgUrl} alt="" className="absolute inset-0 h-full w-full object-cover" onError={(e) => ((e.currentTarget as HTMLImageElement).style.display = 'none')} />
+        // Keyed: onError hides the element, and a new source must start visible.
+        <img key={bgUrl} src={bgUrl} alt="" className="absolute inset-0 h-full w-full object-cover" onError={(e) => ((e.currentTarget as HTMLImageElement).style.display = 'none')} />
       ) : (
         <div className="absolute inset-0" style={{ background: 'var(--bg)' }} />
       )}

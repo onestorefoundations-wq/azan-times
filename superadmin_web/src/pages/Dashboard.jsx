@@ -31,6 +31,9 @@ export default function Dashboard() {
   // the sections actually edited instead of stamping the whole document.
   const [loadedConfig, setLoadedConfig] = useState(null);
   const [configVersion, setConfigVersion] = useState(1);
+  // section_versions as of the load `loadedConfig` came from. A save checks
+  // the row against this so it cannot push a section someone else has moved.
+  const [loadedVersions, setLoadedVersions] = useState({});
   const [loadingConfig, setLoadingConfig] = useState(false);
   const [activeTab, setActiveTab] = useState('profile');
   const [uploading, setUploading] = useState(false);
@@ -72,7 +75,7 @@ export default function Dashboard() {
     try {
       const { data, error } = await supabase
         .from('mosque_configs')
-        .select('id, config_version, config_json')
+        .select('id, config_version, config_json, section_versions')
         .eq('tenant_id', tenantId)
         .maybeSingle();
 
@@ -82,6 +85,7 @@ export default function Dashboard() {
         const filled = withEditableDefaults(data.config_json);
         setConfigId(data.id);
         setConfigVersion(data.config_version);
+        setLoadedVersions(data.section_versions ?? {});
         setConfig(filled);
         // Same object shape as `config`, so the sections seeded above only
         // reach the diff once an admin actually edits them.
@@ -140,21 +144,20 @@ export default function Dashboard() {
           slide_assets: []
         };
 
-        const { data: newRow, error: insertError } = await supabase
-          .from('mosque_configs')
-          .insert([{
-            tenant_id: tenantId,
-            config_version: 1,
-            config_json: defaultConfig
-          }])
-          .select()
-          .single();
+        // Through the RPC rather than a plain insert: an insert leaves
+        // section_versions empty, and screens only pull a section whose version
+        // is above their own, so they would never take this seed.
+        const { data: seeded, error: seedError } = await supabase.rpc('push_config_sections', {
+          p_tenant_id: tenantId,
+          p_sections: defaultConfig,
+          p_device_id: 'superadmin_web',
+        });
 
-        if (insertError) throw insertError;
-        if (newRow) {
-          const filled = withEditableDefaults(newRow.config_json);
-          setConfigId(newRow.id);
-          setConfigVersion(1);
+        if (seedError) throw seedError;
+        if (seeded) {
+          const filled = withEditableDefaults(seeded.config_json);
+          setConfigVersion(seeded.config_version);
+          setLoadedVersions(seeded.section_versions ?? {});
           setConfig(filled);
           setLoadedConfig(filled);
         }
@@ -345,16 +348,34 @@ export default function Dashboard() {
       return;
     }
 
+    // The page loads the row once and keeps it. If a screen edited one of
+    // these sections since, pushing the copy held here would silently put the
+    // old values back. The server compares these versions under its row lock
+    // and refuses the push if any moved (06_stale_push_guard.sql).
+    const expected = {};
+    for (const key of Object.keys(sections)) expected[key] = loadedVersions[key] ?? 0;
+
     const { data: result, error } = await supabase.rpc('push_config_sections', {
       p_tenant_id: tenantId,
       p_sections: sections,
       p_device_id: 'superadmin_web',
+      p_expected_versions: expected,
     });
+
+    const stale = error?.message?.match(/stale_sections:(\S+)/);
+    if (stale) {
+      alert(
+        `These sections were changed elsewhere since this page loaded: ${stale[1].split(',').join(', ')}.\n\n` +
+        'Nothing was saved. Reload the configuration and make your edit again.',
+      );
+      return;
+    }
 
     if (error) {
       alert(`Error updating config: ${error.message}`);
     } else {
       setConfigVersion(result.config_version);
+      setLoadedVersions(result.section_versions ?? {});
       setLoadedConfig(result.config_json);
       setConfig(result.config_json);
       alert(`Saved ${Object.keys(sections).length} section(s). Version is now ${result.config_version}. Connected TV screens will update automatically.`);

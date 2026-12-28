@@ -23,6 +23,7 @@ import SlideshowPanel from '../components/SlideshowPanel';
 import MiniClockOverlay from '../components/MiniClockOverlay';
 import Ticker from '../components/Ticker';
 import FocusTemplate from '../components/FocusTemplate';
+import UpdatePrompt from '../components/UpdatePrompt';
 
 /** Idle delay before the on-screen controls fade away. */
 const CONTROLS_IDLE_MS = 15_000;
@@ -190,6 +191,9 @@ export default function TvDisplay() {
           />
         )}
       </div>
+
+      {/* Never over an adhan alert or the mosque's slides. */}
+      {displayState === 'normal' && <UpdatePrompt />}
 
       {/* On-screen controls. They fade out after 15s of no input; while faded
           they take no clicks, so the tap that brings them back cannot also open

@@ -4,6 +4,7 @@ import { useAppStore } from './store/appStore';
 import { isRtl } from './i18n';
 import { useIsPortrait } from './hooks/useOrientation';
 import { useAppUpdate } from './hooks/useAppUpdate';
+import { startApkUpdateChecks } from './hooks/useApkUpdate';
 import { AudioService } from './core/audioService';
 import { isNative } from './core/nativeAlarms';
 import TvDisplay from './pages/TvDisplay';
@@ -125,6 +126,9 @@ export default function App() {
   useEffect(() => {
     void useAppStore.getState().init();
   }, []);
+
+  // Inert in a browser, where useAppUpdate below does the job.
+  useEffect(() => startApkUpdateChecks(), []);
 
   useDocumentLocale();
   useAudioUnlock();

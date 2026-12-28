@@ -40,10 +40,9 @@ async function clearAllCaches() {
 // ── Row components ───────────────────────────────────────────────
 
 /**
- * The Android build's update panel. It can only point at the download -- an APK
- * cannot replace itself without REQUEST_INSTALL_PACKAGES, which is far more
- * permission than a prayer display should ask for -- so the job here is to make
- * sure a wall-mounted TV is not quietly years behind.
+ * The Android build's update panel. The app downloads a new release by itself
+ * and Android asks before installing it; the browser link is the fallback for a
+ * box where that download does not work.
  */
 function ApkUpdateBlock({ apk, isOnline }: { apk: ApkUpdate; isOnline: boolean }) {
   const t = useTheme();
@@ -53,7 +52,9 @@ function ApkUpdateBlock({ apk, isOnline }: { apk: ApkUpdate; isOnline: boolean }
     idle: 'Checking for a newer release…',
     checking: 'Checking for a newer release…',
     current: 'This is the newest release.',
-    available: `Version ${apk.latest} is available. Download it, then open the file to install over this one.`,
+    available: `Version ${apk.latest} is available, but this display could not download it. It will try again, or use the link below.`,
+    downloading: `Downloading version ${apk.latest}…`,
+    ready: `Version ${apk.latest} is downloaded and ready to install.`,
     offline: 'No internet, so the latest release is unknown. This display keeps working either way.',
     error: 'Could not reach GitHub just now. It will try again later.',
   };
@@ -66,16 +67,23 @@ function ApkUpdateBlock({ apk, isOnline }: { apk: ApkUpdate; isOnline: boolean }
       <div
         style={{
           fontSize: 12,
-          color: apk.state === 'available' ? t.accentTeal : t.textSecondary,
+          color: apk.state === 'available' || apk.state === 'ready' ? t.accentTeal : t.textSecondary,
           margin: '12px 0',
           lineHeight: 1.6,
         }}
       >
-        {note[apk.state]}
+        {apk.installError ?? note[apk.state]}
       </div>
 
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-        <PrimaryButton onClick={apk.check} disabled={apk.state === 'checking'}>
+        {apk.state === 'ready' && (
+          <PrimaryButton onClick={() => void apk.install()}>Install {apk.latest}</PrimaryButton>
+        )}
+
+        <PrimaryButton
+          onClick={() => void apk.check()}
+          disabled={apk.state === 'checking' || apk.state === 'downloading'}
+        >
           {apk.state === 'checking' ? 'Checking…' : 'Check for Updates'}
         </PrimaryButton>
 
@@ -103,8 +111,8 @@ function ApkUpdateBlock({ apk, isOnline }: { apk: ApkUpdate; isOnline: boolean }
       </div>
 
       <div style={{ fontSize: 12, color: t.textSecondary, marginTop: 8, lineHeight: 1.6 }}>
-        Installing keeps this display's settings. The app cannot install the update by itself, so
-        the download opens in your browser.
+        Installing keeps this display's settings. Android asks you to confirm, and the first time also
+        to allow Masjid Display to install apps.
       </div>
     </>
   );

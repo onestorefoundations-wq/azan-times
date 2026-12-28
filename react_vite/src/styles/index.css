@@ -118,3 +118,10 @@ body,
 .force-landscape {
   transform-origin: center center;
 }
+
+/* A TV remote has no pointer: the focused button has to be obvious from across
+   the room. */
+.update-prompt-btn:focus {
+  outline: 3px solid #fff;
+  outline-offset: 2px;
+}

@@ -206,15 +206,19 @@ sha256sum dl.apk app-release.apk     # the two must match
 
 ### What publishing now does on its own
 
-Since v1.0.6 the app checks GitHub for a newer release every few hours and
-offers the download from Settings → App. Publishing is therefore how installed
+Since v1.0.12 the app checks GitHub for a newer release at start, every six
+hours and when the network returns. It downloads the APK in the background,
+verifies it (`AppUpdatePlugin`: same package, higher `versionCode`, same signing
+key) and shows "Update ready" on the display. v1.0.6 to v1.0.11 check only while
+Settings → App is open, and only link to the download. Publishing is therefore how installed
 displays find out; nothing else has to be done to notify them.
 
 Two limits worth remembering. A display only checks if it is running a build
 that contains the checker, so anything on v1.0.5 or earlier needs one manual
-sideload before it will ever self-announce. And the app can only *offer* the
-download — installing is a human tapping the file, because automating it needs
-`REQUEST_INSTALL_PACKAGES`, a far larger permission than this app should hold.
+sideload before it will ever self-announce. And nothing installs silently: a
+person confirms Android's prompt, and the first time also allows Masjid Display
+to install apps (`REQUEST_INSTALL_PACKAGES`). A silent install would need each
+box set up with the app as device owner.
 
 ## Cheap TV boxes
 

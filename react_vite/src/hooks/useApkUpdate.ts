@@ -9,16 +9,16 @@
  * even if it did not, reloading re-reads the same bundled files. A packaged app
  * only changes when a new APK is installed.
  *
- * So this compares the app's own versionName against the newest GitHub release
- * and hands over the download link. It cannot install anything: sideloading is
- * the user's job, and asking for REQUEST_INSTALL_PACKAGES to automate it would
- * be a far bigger permission than a prayer-times display should hold.
+ * So this compares the app's own versionName against the newest GitHub release,
+ * has the native AppUpdate plugin fetch and verify the APK in the background,
+ * and then offers it. Android still asks the user to confirm the install.
  *
  * TV boxes are the reason this matters. Nobody browses to a wall-mounted
  * display, so without a prompt it sits on whatever build was sideloaded onto it
- * indefinitely.
+ * indefinitely. For the same reason the checks run for as long as the app does
+ * (startApkUpdateChecks, from App), not only while the settings tab is open.
  */
-import { useCallback, useEffect, useState } from 'react';
+import { create } from 'zustand';
 
 const REPO = 'onestorefoundations-wq/azan-times';
 const RELEASES_API = `https://api.github.com/repos/${REPO}/releases/latest`;
@@ -33,7 +33,11 @@ export type ApkUpdateState =
   | 'idle'
   | 'checking'
   | 'current'
+  /** Newer release exists but is not on this device; the link is the way in. */
   | 'available'
+  | 'downloading'
+  /** Downloaded and verified; install() opens Android's installer. */
+  | 'ready'
   | 'offline'
   | 'error';
 
@@ -45,8 +49,24 @@ export interface ApkUpdate {
   latest: string | null;
   /** Direct APK link when the release has one, else the releases page. */
   url: string;
-  check: () => void;
+  /** Why the last install attempt did not open the installer, if it did not. */
+  installError: string | null;
+  check: () => Promise<void>;
+  install: () => Promise<void>;
 }
+
+interface AppUpdatePlugin {
+  download(options: { url: string; version: string }): Promise<void>;
+  install(): Promise<{ needsPermission: boolean }>;
+}
+
+const plugin = (): AppUpdatePlugin | null => {
+  const cap = (window as unknown as {
+    Capacitor?: { isNativePlatform?: () => boolean; Plugins?: Record<string, unknown> };
+  }).Capacitor;
+  if (!cap?.isNativePlatform?.()) return null;
+  return (cap.Plugins?.AppUpdate as AppUpdatePlugin) ?? null;
+};
 
 /**
  * Compares dotted numeric versions, ignoring a leading "v" and any suffix.
@@ -72,61 +92,108 @@ export function isNewerVersion(latest: string, running: string): boolean {
   return false;
 }
 
-export function useApkUpdate(): ApkUpdate {
+export const useApkUpdate = create<ApkUpdate>((set, get) => {
   const running = __NATIVE_VERSION__;
-  const [state, setState] = useState<ApkUpdateState>(running ? 'idle' : 'unsupported');
-  const [latest, setLatest] = useState<string | null>(null);
-  const [url, setUrl] = useState<string>(RELEASES_PAGE);
+  let busy = false;
 
-  const check = useCallback(() => {
-    if (!running) return;
+  const runCheck = async (): Promise<void> => {
+    // A verified download stays on offer whatever this check finds; only a
+    // newer release replaces it.
+    const had = get();
+    const ready = had.state === 'ready';
     if (!navigator.onLine) {
-      setState('offline');
+      if (!ready) set({ state: 'offline' });
       return;
     }
-    setState('checking');
+    if (!ready) set({ state: 'checking' });
 
-    void (async () => {
+    let tag: string | null;
+    let apkUrl: string | undefined;
+    try {
+      const res = await fetch(RELEASES_API, {
+        headers: { Accept: 'application/vnd.github+json' },
+        cache: 'no-store',
+        // The WebView on cheap TV boxes predates AbortSignal altogether.
+        signal: typeof AbortSignal === 'undefined' ? undefined : AbortSignal.timeout?.(10000),
+      });
+      // An unauthenticated GitHub API call is rate-limited per IP, and a
+      // display behind a shared connection can be refused through no fault of
+      // its own. That is not an error worth alarming anyone about.
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as {
+        tag_name?: string;
+        assets?: { name: string; browser_download_url: string }[];
+      };
+      tag = data.tag_name ?? null;
+      apkUrl = (data.assets ?? []).find((a) => a.name.toLowerCase().endsWith('.apk'))
+        ?.browser_download_url;
+    } catch {
+      if (!ready) set({ state: 'error' });
+      return;
+    }
+
+    if (ready && had.latest === tag) return;
+    set({ latest: tag, url: apkUrl ?? RELEASES_PAGE, installError: null });
+    if (!running || !tag || !isNewerVersion(tag, running)) {
+      set({ state: 'current' });
+      return;
+    }
+
+    const native = plugin();
+    if (!native || !apkUrl) {
+      set({ state: 'available' });
+      return;
+    }
+    set({ state: 'downloading' });
+    try {
+      await native.download({ url: apkUrl, version: tag.replace(/^v/i, '') });
+      set({ state: 'ready' });
+    } catch (e) {
+      // The next check tries again; until then the manual link still works.
+      console.warn('[Update] download failed', e);
+      set({ state: 'available' });
+    }
+  };
+
+  return {
+    state: running ? 'idle' : 'unsupported',
+    running,
+    latest: null,
+    url: RELEASES_PAGE,
+    installError: null,
+
+    async check() {
+      if (!running || busy) return;
+      busy = true;
       try {
-        const res = await fetch(RELEASES_API, {
-          headers: { Accept: 'application/vnd.github+json' },
-          cache: 'no-store',
-          signal: AbortSignal.timeout?.(10000) ?? undefined,
-        });
-        // An unauthenticated GitHub API call is rate-limited per IP, and a
-        // display behind a shared connection can be refused through no fault of
-        // its own. That is not an error worth alarming anyone about.
-        if (!res.ok) {
-          setState('error');
-          return;
-        }
-
-        const data = (await res.json()) as {
-          tag_name?: string;
-          assets?: { name: string; browser_download_url: string }[];
-        };
-        const tag = data.tag_name ?? null;
-        const apk = (data.assets ?? []).find((a) => a.name.toLowerCase().endsWith('.apk'));
-
-        setLatest(tag);
-        setUrl(apk?.browser_download_url ?? RELEASES_PAGE);
-        setState(tag && isNewerVersion(tag, running) ? 'available' : 'current');
-      } catch {
-        setState('error');
+        await runCheck();
+      } finally {
+        busy = false;
       }
-    })();
-  }, [running]);
+    },
 
-  useEffect(() => {
-    if (!running) return;
-    check();
-    const timer = setInterval(check, POLL_MS);
-    window.addEventListener('online', check);
-    return () => {
-      clearInterval(timer);
-      window.removeEventListener('online', check);
-    };
-  }, [running, check]);
+    async install() {
+      const native = plugin();
+      if (!native || get().state !== 'ready') return;
+      set({ installError: null });
+      try {
+        await native.install();
+      } catch (e) {
+        set({ installError: (e as Error)?.message || 'Could not open the installer' });
+      }
+    },
+  };
+});
 
-  return { state, running, latest, url, check };
+/** Checks now, every six hours, and whenever the network returns. */
+export function startApkUpdateChecks(): () => void {
+  if (!__NATIVE_VERSION__) return () => undefined;
+  const check = () => void useApkUpdate.getState().check();
+  check();
+  const timer = setInterval(check, POLL_MS);
+  window.addEventListener('online', check);
+  return () => {
+    clearInterval(timer);
+    window.removeEventListener('online', check);
+  };
 }

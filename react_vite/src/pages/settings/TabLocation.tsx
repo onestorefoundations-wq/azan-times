@@ -208,8 +208,8 @@ export default function TabLocation({
             }}
           >
             {coveredToday
-              ? `Adhan, sunrise and Iqamah all follow the printed sheet for ${zone.label}. This calendar covers ${calendar.coverage}; outside those dates the app goes back to calculating from the location below, so keep the coordinates correct. Per-prayer adhan offsets are ignored while a calendar is in use — the sheet is taken as printed. Iqamah is still the adhan plus each prayer's wait from Prayer Offsets.`
-              : `This calendar covers ${calendar.coverage}, which does not include today — the app is calculating from the location below until a covered date arrives. Keep the coordinates correct.`}
+              ? `Adhan, sunrise and Iqamah all follow the printed sheet for ${zone.label}. This calendar covers ${zone.coverage}; outside those dates the app goes back to calculating from the location below, so keep the coordinates correct. Per-prayer adhan offsets are ignored while a calendar is in use — the sheet is taken as printed. Iqamah is still the adhan plus each prayer's wait from Prayer Offsets.`
+              : `This calendar covers ${zone.coverage}, which does not include today — the app is calculating from the location below until a covered date arrives. Keep the coordinates correct.`}
           </div>
 
           <div style={{ marginBottom: 16 }}>
@@ -227,7 +227,7 @@ export default function TabLocation({
                 12-hour form, whole month at once, so the two read side by side.
               */}
               <div style={{ color: t.textSecondary, fontSize: 12, lineHeight: 1.5, marginBottom: 8 }}>
-                {calendar.label} — {zone.label}, {calendar.coverage}. Compare against the printed
+                {calendar.label} — {zone.label}, {zone.coverage}. Compare against the printed
                 sheet; today's row is highlighted. Iqamah is not printed on the sheet and is added
                 from Prayer Offsets.
               </div>

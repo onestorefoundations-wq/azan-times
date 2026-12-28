@@ -131,14 +131,20 @@ export const SupabaseSync = {
         );
       }
 
-      const dirty = StorageService.getDirtySections();
-      const localVersions = StorageService.getSectionVersions();
-
-      const { data: remote } = await supabase
+      const { data: remote, error: readError } = await supabase
         .from('mosque_configs')
         .select('config_version, config_json, section_versions')
         .eq('tenant_id', tenantId)
         .maybeSingle();
+      // A failed read also comes back with no data. Taken for an empty account
+      // it would push every section here over the cloud's newer ones.
+      if (readError) throw new Error(readError.message);
+
+      // Read after the fetch, not before: a save made while it was in flight
+      // marks its section dirty, and a list taken earlier would let the pull
+      // overwrite that edit with the cloud's older copy.
+      const dirty = StorageService.getDirtySections();
+      const localVersions = StorageService.getSectionVersions();
 
       if (remote) {
         // Pull only the sections that actually moved, and never one this device
@@ -186,62 +192,39 @@ export const SupabaseSync = {
    * revert another device's work.
    */
   async pushConfigToCloud(config: AppConfig, sections?: ConfigSection[]) {
-    const tenantId = config.profile.tenantId;
-    if (!tenantId) return;
+    if (!config.profile.tenantId) return;
 
     const names = sections && sections.length > 0 ? sections : [...CONFIG_SECTIONS];
-    const all = appConfigToCloudSections(config);
-    const payload: Record<string, unknown> = {};
-    for (const name of names) payload[name] = all[name];
-
-    const deviceId = config.meta.deviceId ?? 'unknown';
 
     // Marked before the call and cleared only on success, so a failure at any
     // point (offline, token rejected, tab closed mid-flight) leaves a durable
     // marker for the next syncNow.
     StorageService.markSectionsDirty(names);
 
-    const { data, error } = await supabase.rpc('push_config_sections', {
-      p_tenant_id: tenantId,
-      p_sections: payload,
-      p_device_id: deviceId,
-    });
-    if (error) throw new Error(error.message);
-
-    const result = (data ?? {}) as {
-      config_version?: number;
-      section_versions?: SectionVersions;
-    };
-
-    // Only the sections this push carried. The server returns the whole map,
-    // and saving it verbatim claimed agreement with sections this device has
-    // never seen: a ticker edited on the phone while this screen was asleep got
-    // stamped as "already in step" by the next unrelated push here, and the
-    // pull filter then skipped it for good.
-    const pushedVersions = { ...StorageService.getSectionVersions() };
-    const remoteVersions = result.section_versions ?? {};
-    for (const name of names) {
-      const v = remoteVersions[name];
-      if (typeof v === 'number') pushedVersions[name] = v;
-    }
-    StorageService.saveSectionVersions(pushedVersions);
-    StorageService.saveSyncMeta({
-      ...config.meta,
-      supabaseConfigVersion: result.config_version ?? config.meta.supabaseConfigVersion,
-      lastSuccessfulSync: Date.now(),
-    });
-    StorageService.clearDirtySections(names);
+    // One push at a time. Two in flight for the same section could commit out
+    // of order and leave the cloud holding the older edit, with both having
+    // cleared the dirty marker so nothing ever retried.
+    const run = pushQueue.then(() => pushSections(names));
+    pushQueue = run.catch(() => undefined);
+    return run;
   },
 
   async linkAccount(identifier: string, password: string): Promise<LinkedAccountResult> {
     const session = await AuthSession.login(identifier, password);
     const tenantId = session.tenantId;
 
-    const { data: cfg } = await supabase
+    const { data: cfg, error: readError } = await supabase
       .from('mosque_configs')
       .select('config_version, config_json, section_versions')
       .eq('tenant_id', tenantId)
       .maybeSingle();
+    if (readError) {
+      // Not the same as an empty account: linking now would queue this device's
+      // defaults to replace the mosque's real settings. Nothing local has been
+      // touched yet, so drop the new session and let the user try again.
+      AuthSession.clear();
+      throw new Error(`Could not load the mosque settings, please try again. (${readError.message})`);
+    }
 
     const currentConfig = StorageService.loadConfig();
     const updatedMeta = {
@@ -372,6 +355,65 @@ export const SupabaseSync = {
 };
 
 // ── internal ──────────────────────────────────────────────────
+
+/** Tail of the push chain; pushConfigToCloud appends to it. Never rejects. */
+let pushQueue: Promise<unknown> = Promise.resolve();
+
+/**
+ * Sends [names] as they stand in storage when the push actually runs, not as
+ * they were when it was queued, so a queued push can never send an older copy
+ * than one already on disk.
+ */
+async function pushSections(names: ConfigSection[]): Promise<void> {
+  const config = StorageService.loadConfig();
+  const tenantId = config.profile.tenantId;
+  if (!tenantId) return;
+
+  const all = appConfigToCloudSections(config);
+  const payload: Record<string, unknown> = {};
+  for (const name of names) payload[name] = all[name];
+
+  const { data, error } = await supabase.rpc('push_config_sections', {
+    p_tenant_id: tenantId,
+    p_sections: payload,
+    p_device_id: config.meta.deviceId ?? 'unknown',
+  });
+  if (error) throw new Error(error.message);
+
+  const result = (data ?? {}) as {
+    config_version?: number;
+    section_versions?: SectionVersions;
+  };
+
+  // Only the sections this push carried. The server returns the whole map,
+  // and saving it verbatim claimed agreement with sections this device has
+  // never seen: a ticker edited on the phone while this screen was asleep got
+  // stamped as "already in step" by the next unrelated push here, and the
+  // pull filter then skipped it for good.
+  const pushedVersions = { ...StorageService.getSectionVersions() };
+  const remoteVersions = result.section_versions ?? {};
+  for (const name of names) {
+    const v = remoteVersions[name];
+    if (typeof v === 'number') pushedVersions[name] = v;
+  }
+  StorageService.saveSectionVersions(pushedVersions);
+
+  // Meta and sections are re-read: the snapshot above is stale if the user
+  // saved, or a pull landed, while the RPC was in flight. Writing the old meta
+  // back would revert display settings; clearing a section edited since would
+  // strand that edit locally with nothing left to push it.
+  const now = StorageService.loadConfig();
+  StorageService.saveSyncMeta({
+    ...now.meta,
+    supabaseConfigVersion: result.config_version ?? now.meta.supabaseConfigVersion,
+    lastSuccessfulSync: Date.now(),
+  });
+  const current = appConfigToCloudSections(now);
+  const settled = names.filter(
+    (name) => JSON.stringify(current[name]) === JSON.stringify(payload[name]),
+  );
+  StorageService.clearDirtySections(settled);
+}
 
 /** localStorage flag: this build has already run the version-map repair. */
 const REPAIR_KEY = 'section_versions_repaired_v1';

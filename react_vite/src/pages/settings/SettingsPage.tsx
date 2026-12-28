@@ -5,9 +5,9 @@
  * The 6 config tabs edit a local draft; Save persists + (Phase 4) pushes to cloud.
  * Media & Cloud tabs act on the live store directly.
  */
-import { CSSProperties, useMemo, useState } from 'react';
+import { CSSProperties, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { AppConfig } from '../../core/appConfig';
+import { AppConfig, rebaseConfig } from '../../core/appConfig';
 import { StorageService } from '../../core/storageService';
 import { useAppStore } from '../../store/appStore';
 import { SettingsThemeProvider, makeTokens, useIsNarrow } from './helpers';
@@ -98,6 +98,16 @@ export default function SettingsPage() {
   const saveConfig = useAppStore((s) => s.saveConfig);
 
   const [draft, setDraft] = useState<AppConfig>(storeConfig);
+  // The config the draft was started from. When another device's change lands
+  // while this page is open, the edits made here are carried onto it, so the
+  // form shows current values and Save cannot revert them.
+  const draftBase = useRef<AppConfig>(storeConfig);
+  useEffect(() => {
+    const base = draftBase.current;
+    if (base === storeConfig) return;
+    draftBase.current = storeConfig;
+    setDraft((d) => rebaseConfig(base, d, storeConfig));
+  }, [storeConfig]);
   const [activeTab, setActiveTab] = useState<TabKey>('general');
   // On phones the rail becomes a drawer; on desktop it is always on screen.
   const narrow = useIsNarrow();
@@ -116,7 +126,7 @@ export default function SettingsPage() {
 
   const close = () => navigate('/');
   const save = async () => {
-    await saveConfig(draft);
+    await saveConfig(rebaseConfig(draftBase.current, draft, StorageService.loadConfig()));
     close();
   };
 
@@ -310,7 +320,13 @@ export default function SettingsPage() {
             )}
             {activeTab === 'media' && <TabMediaLibrary />}
             {activeTab === 'account' && (
-              <TabCloudAccount onConfigRefreshed={() => setDraft(useAppStore.getState().config)} />
+              <TabCloudAccount
+                onConfigRefreshed={() => {
+                  const fresh = useAppStore.getState().config;
+                  draftBase.current = fresh;
+                  setDraft(fresh);
+                }}
+              />
             )}
             {activeTab === 'app' && <TabAppInfo />}
           </div>

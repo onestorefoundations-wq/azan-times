@@ -748,6 +748,31 @@ export const changedSections = (a: AppConfig, b: AppConfig): ConfigSection[] => 
 };
 
 /**
+ * Replays the edits made between [base] and [edited] onto [latest], field by
+ * field. A field the user did not touch takes its value from [latest], so a
+ * form opened before a cloud pull cannot put the older values back on save.
+ */
+export const rebaseConfig = (base: AppConfig, edited: AppConfig, latest: AppConfig): AppConfig => {
+  const rebaseGroup = <T extends object>(b: T, e: T, l: T): T => {
+    const next = { ...l };
+    for (const key of Object.keys(e) as (keyof T)[]) {
+      if (JSON.stringify(e[key]) !== JSON.stringify(b[key])) next[key] = e[key];
+    }
+    return next;
+  };
+  return {
+    profile: rebaseGroup(base.profile, edited.profile, latest.profile),
+    adjustments: rebaseGroup(base.adjustments, edited.adjustments, latest.adjustments),
+    features: rebaseGroup(base.features, edited.features, latest.features),
+    slideshow: rebaseGroup(base.slideshow, edited.slideshow, latest.slideshow),
+    jumuah: rebaseGroup(base.jumuah, edited.jumuah, latest.jumuah),
+    ticker: rebaseGroup(base.ticker, edited.ticker, latest.ticker),
+    quotes: rebaseGroup(base.quotes, edited.quotes, latest.quotes),
+    meta: rebaseGroup(base.meta, edited.meta, latest.meta),
+  };
+};
+
+/**
  * Apply a subset of cloud sections onto the current config, leaving every other
  * section — and all device-local meta — untouched.
  */
